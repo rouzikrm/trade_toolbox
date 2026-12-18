@@ -59,6 +59,12 @@ enum ENUM_PRICE_SRC
    PS_UL     = 3     // ULLow - ULHi
   };
 
+enum ENUM_DEG_TEST
+  {
+   DT_TOUCH = 0,     // Candle range touches the line
+   DT_SMART = 1      // Same rules as the smart lines (support / resistance test)
+  };
+
 //--- Square ---------------------------------------------------------
 input group "Square"
 input datetime InpAnchorTime  = D'2026.01.01 00:00';  // Anchor candle (start, bottom-left)
@@ -99,6 +105,8 @@ input color    DegMidColor  = clrDodgerBlue;          // Mid levels color
 input color    DegWeakColor = clrGold;                // Weak levels color
 input color    DegULColor   = clrTomato;              // UL levels color
 input int      InpDegWidth  = 2;                      // Degree line width
+input bool     InpDegHighlight = true;                // Highlight + arrow when a candle meets a degree line while CRSI is near a bound
+input ENUM_DEG_TEST InpDegTest = DT_TOUCH;            // What counts as "candle meets the line"
 
 //--- Replicas -------------------------------------------------------
 input group "Replicas"
@@ -200,6 +208,20 @@ datetime g_lastPrintDay = 0;     // debug: last day printed
 long     g_lastKey      = 0;     // debug: last (day, source) printed by PairPrices
 string   g_srcText      = "";    // description of the pair currently used by the square
 bool     g_degDone[];            // per replica column: degree levels already drawn
+
+//--- one drawn degree line (for candle tests / highlighting)
+struct SDeg
+  {
+   int    col;                   // replica column
+   int    k;                     // 0 MidHi, 1 MidLow, 2 WeakHi, 3 WeakLow, 4 ULHi, 5 ULLow
+   double ta, tb;                // column start / end, bars from the anchor
+   double price;
+   int    state;                 // 4 = resistance + CRSI near HighBound, 8 = support + CRSI near LowBound
+   color  baseCol;
+   string name;
+  };
+SDeg     g_deg[];
+int      g_degN = 0;
 
 //+------------------------------------------------------------------+
 //| CRSI engine (same logic as CyclicParabolicRSI_AutoCycle)         |
@@ -647,7 +669,7 @@ datetime RelTime(const double t)   // t = bars from anchor
 
 // arrow on the candle at shift s where a CRSI-confirmed test happened
 // support (CRSI near LowBound): up arrow under the candle; resistance (CRSI near HighBound): down arrow above it
-void MarkArrow(const int s, const bool support)
+void MarkArrow(const int s, const bool support, const string what = "Gann")
   {
    if(!InpArrowOn)
       return;
@@ -665,8 +687,8 @@ void MarkArrow(const int s, const bool support)
    ObjectSetInteger(0, nm, OBJPROP_SELECTABLE, false);
    ObjectSetInteger(0, nm, OBJPROP_HIDDEN, true);
    ObjectSetInteger(0, nm, OBJPROP_BACK, false);
-   ObjectSetString(0, nm, OBJPROP_TOOLTIP, support ? "Gann support tested, CRSI near LowBound"
-                                                   : "Gann resistance tested, CRSI near HighBound");
+   ObjectSetString(0, nm, OBJPROP_TOOLTIP, what + (support ? " support tested, CRSI near LowBound"
+                                                           : " resistance tested, CRSI near HighBound"));
   }
 
 //+------------------------------------------------------------------+
@@ -892,6 +914,85 @@ void BuildItems()
 //+------------------------------------------------------------------+
 //| Gann degree price projection: one set of 6 levels per column     |
 //+------------------------------------------------------------------+
+// test the candle at bars-from-anchor t against one degree line. Only CRSI-confirmed results are returned:
+// 4 = resistance (candle meets the line) + CRSI near HighBound, 8 = support + CRSI near LowBound.
+// Confirmed candles also get an arrow.
+int TestDegBar(const SDeg &d, const int t)
+  {
+   if(!InpDegHighlight || !InpRsiOn)
+      return(0);
+   int s = g_sA - t;
+   if(s < 1 || s >= ArraySize(g_rates))             // closed candles only
+      return(0);
+   if(t < d.ta - 1e-9 || t > d.tb + 1e-9)           // candle must lie inside the column
+      return(0);
+
+   double lvl = d.price;
+   int r = 0;
+   if(InpDegTest == DT_TOUCH)
+     {
+      if(g_rates[s].low <= lvl && g_rates[s].high >= lvl)
+         r = 3;
+     }
+   else
+     {
+      if(InpSupOn && g_rates[s].low < lvl && g_rates[s].close > lvl &&
+         CandleOK(InpSupFilter, g_rates[s].open, g_rates[s].close))
+         r |= 1;
+      if(InpResOn && g_rates[s].high > lvl && g_rates[s].close < lvl &&
+         CandleOK(InpResFilter, g_rates[s].open, g_rates[s].close))
+         r |= 2;
+     }
+
+   int out = 0;
+   if((r & 1) != 0 && RsiNear(s, false)) { out |= 8; MarkArrow(s, true,  "Gann degree"); }
+   if((r & 2) != 0 && RsiNear(s, true))  { out |= 4; MarkArrow(s, false, "Gann degree"); }
+   return(out);
+  }
+
+void StyleDeg(const int i)
+  {
+   bool rS = ((g_deg[i].state & 8) != 0);
+   bool rR = ((g_deg[i].state & 4) != 0);
+   color c;
+   if(rS && rR)  c = InpRsiBothColor;
+   else if(rR)   c = InpRsiResColor;
+   else if(rS)   c = InpRsiSupColor;
+   else          return;
+   ObjectSetInteger(0, g_deg[i].name, OBJPROP_COLOR, c);
+   ObjectSetInteger(0, g_deg[i].name, OBJPROP_WIDTH, InpRsiHlWidth);
+  }
+
+// every closed candle inside the column, once, when the line is created
+void ScanDeg(const int i)
+  {
+   int tS = (int)MathMax(0.0, MathCeil(g_deg[i].ta - 1e-9));
+   int tE = (int)MathMin(MathFloor(g_deg[i].tb + 1e-9), (double)(g_sA - 1));
+   int st = 0;
+   for(int t = tS; t <= tE; t++)
+      st |= TestDegBar(g_deg[i], t);
+   g_deg[i].state = st;
+   if(st != 0)
+      StyleDeg(i);
+  }
+
+// on a new candle: test the candle that just closed against every degree line
+void IncrementalDegUpdate()
+  {
+   if(!InpDegHighlight)
+      return;
+   int t = g_sA - 1;
+   for(int i = 0; i < g_degN; i++)
+     {
+      int add = TestDegBar(g_deg[i], t);
+      if((g_deg[i].state | add) != g_deg[i].state)
+        {
+         g_deg[i].state |= add;
+         StyleDeg(i);
+        }
+     }
+  }
+
 // degree level = (sqrt(open * DegScale) +/- offset) ^ DegExponent / DegScale
 double DegLevel(const double anchorOpen, const double off, const bool upper)
   {
@@ -911,6 +1012,18 @@ void DegLine(const int col, const int k, const string tag, const double ta, cons
    string nm = DEG_PFX + IntegerToString(col) + "_" + IntegerToString(k);
    MakeTrend(nm, ta, price, tb, price, clr, InpDegWidth);
    ObjectSetString(0, nm, OBJPROP_TOOLTIP, "Column " + IntegerToString(col + 1) + " " + tag + " " + DoubleToString(price, _Digits));
+
+   // remember the line so candles can be tested against it
+   ArrayResize(g_deg, g_degN + 1);
+   g_deg[g_degN].col     = col;
+   g_deg[g_degN].k       = k;
+   g_deg[g_degN].ta      = ta;
+   g_deg[g_degN].tb      = tb;
+   g_deg[g_degN].price   = price;
+   g_deg[g_degN].state   = 0;
+   g_deg[g_degN].baseCol = clr;
+   g_deg[g_degN].name    = nm;
+   g_degN++;
   }
 
 // Every replica column is anchored on the open of its first candle; its levels
@@ -942,12 +1055,15 @@ void DrawDegrees()
       if(ao <= 0.0)
          continue;
 
+      int firstDeg = g_degN;
       DegLine(c, 0, "MidHi",   ta, tb, DegLevel(ao, DegMidOff,  true),  DegMidColor);
       DegLine(c, 1, "MidLow",  ta, tb, DegLevel(ao, DegMidOff,  false), DegMidColor);
       DegLine(c, 2, "WeakHi",  ta, tb, DegLevel(ao, DegWeakOff, true),  DegWeakColor);
       DegLine(c, 3, "WeakLow", ta, tb, DegLevel(ao, DegWeakOff, false), DegWeakColor);
       DegLine(c, 4, "ULHi",    ta, tb, DegLevel(ao, DegULOff,   true),  DegULColor);
       DegLine(c, 5, "ULLow",   ta, tb, DegLevel(ao, DegULOff,   false), DegULColor);
+      for(int d = firstDeg; d < g_degN; d++)           // candles already inside this column
+         ScanDeg(d);
       g_degDone[c] = true;
 
       if(DebugPrint)
@@ -965,6 +1081,8 @@ void Rebuild()
    ObjectsDeleteAll(0, ARR_PFX);          // arrows are re-created by the scan below
    ObjectsDeleteAll(0, DEG_PFX);          // degree levels are re-created by DrawDegrees()
    ArrayResize(g_degDone, 0);
+   g_degN = 0;
+   ArrayResize(g_deg, 0);
    BuildItems();
    for(int i = 0; i < g_n; i++)
      {
@@ -1018,6 +1136,15 @@ void CheckAlerts()
          nS++;
       if((h & 2) != 0)
          nR++;
+      if((h & 8) != 0)
+         nSC++;
+      if((h & 4) != 0)
+         nRC++;
+     }
+   // degree lines tested by the candle that just closed (counted in the CRSI-confirmed alert)
+   for(int i = 0; i < g_degN; i++)
+     {
+      int h = TestDegBar(g_deg[i], t);
       if((h & 8) != 0)
          nSC++;
       if((h & 4) != 0)
@@ -1222,6 +1349,7 @@ void Update()
       IncrementalUpdate();
 
    DrawDegrees();                       // draws the columns whose first candle has formed
+   IncrementalDegUpdate();              // test the candle that just closed against the degree lines
 
    if(!first && newBar)
       CheckAlerts();
