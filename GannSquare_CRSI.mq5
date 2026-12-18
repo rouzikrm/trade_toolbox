@@ -87,6 +87,19 @@ input color    WeakColor    = clrGold;                // Weak levels color
 input color    ULColor      = clrTomato;              // UL levels color
 input bool     DebugPrint   = false;                  // Print each day's anchor and levels to the Experts log
 
+//--- Gann degree price projection (one set per replica column) ------
+input group "Gann degree price projection (drawn in every replica column)"
+input bool     InpDegOn     = true;                   // Draw the degree levels in each column
+input double   DegScale     = 1.0;                    // Scale factor (range_open = open * scale)
+input double   DegExponent  = 2.0;                    // Power applied to (sqrt(range_open) +/- offset)
+input double   DegMidOff    = 0.09;                   // Mid offset   (MidHi / MidLow)
+input double   DegWeakOff   = 0.045;                  // Weak offset  (WeakHi / WeakLow)
+input double   DegULOff     = 0.18;                   // UL offset    (ULHi / ULLow)
+input color    DegMidColor  = clrDodgerBlue;          // Mid levels color
+input color    DegWeakColor = clrGold;                // Weak levels color
+input color    DegULColor   = clrTomato;              // UL levels color
+input int      InpDegWidth  = 2;                      // Degree line width
+
 //--- Replicas -------------------------------------------------------
 input group "Replicas"
 input bool     InpReplicas       = true;                 // Fill with replicas
@@ -151,8 +164,9 @@ double g_right[5]  = {0.5, 1.0 / 3.0, 0.25, 0.2, 0.125};
 double g_radii[10] = {0.20, 0.28, 0.30, 0.40, 0.445, 0.60, 0.63, 0.80, 0.825, 1.00};
 
 const string PFX      = "GannSq1_";
-const string INFO_OBJ = "GannSqInfo_label";
-const string ARR_PFX  = "GannSqArr_";
+const string INFO_OBJ = "GannSqInfo1_label";
+const string ARR_PFX  = "GannSqArr1_";
+const string DEG_PFX  = "GannDeg1_";
 
 //--- One drawn line / arc. Coordinates are (bars from anchor, price). ---
 struct SItem
@@ -185,6 +199,7 @@ double   g_anchorOpen   = 0.0;   // open of the anchor candle
 datetime g_lastPrintDay = 0;     // debug: last day printed
 long     g_lastKey      = 0;     // debug: last (day, source) printed by PairPrices
 string   g_srcText      = "";    // description of the pair currently used by the square
+bool     g_degDone[];            // per replica column: degree levels already drawn
 
 //+------------------------------------------------------------------+
 //| CRSI engine (same logic as CyclicParabolicRSI_AutoCycle)         |
@@ -874,10 +889,82 @@ void BuildItems()
      }
   }
 
+//+------------------------------------------------------------------+
+//| Gann degree price projection: one set of 6 levels per column     |
+//+------------------------------------------------------------------+
+// degree level = (sqrt(open * DegScale) +/- offset) ^ DegExponent / DegScale
+double DegLevel(const double anchorOpen, const double off, const bool upper)
+  {
+   double sq = MathSqrt(anchorOpen * DegScale);
+   double v  = upper ? sq + off : sq - off;
+   if(v <= 0.0)
+      return(EMPTY_VALUE);
+   return(MathPow(v, DegExponent) / DegScale);
+  }
+
+// horizontal line of one level across one column (ta..tb are bars from the anchor)
+void DegLine(const int col, const int k, const string tag, const double ta, const double tb,
+             const double price, const color clr)
+  {
+   if(price == EMPTY_VALUE)
+      return;
+   string nm = DEG_PFX + IntegerToString(col) + "_" + IntegerToString(k);
+   MakeTrend(nm, ta, price, tb, price, clr, InpDegWidth);
+   ObjectSetString(0, nm, OBJPROP_TOOLTIP, "Column " + IntegerToString(col + 1) + " " + tag + " " + DoubleToString(price, _Digits));
+  }
+
+// Every replica column is anchored on the open of its first candle; its levels
+// are (sqrt(open * DegScale) +/- offset) ^ DegExponent / DegScale, drawn only inside that column.
+// A column whose first candle has not formed yet is drawn when that candle appears.
+void DrawDegrees()
+  {
+   if(!InpDegOn || g_W <= 0.0)
+      return;
+   int    N  = InpReplicas ? MathMax(2, InpGridN) : 1;
+   double cw = g_W / N;
+   if(ArraySize(g_degDone) != N)
+     {
+      ArrayResize(g_degDone, N);
+      ArrayInitialize(g_degDone, false);
+     }
+
+   for(int c = 0; c < N; c++)
+     {
+      if(g_degDone[c])
+         continue;
+      double ta = cw * c;                              // column start / end, bars from the anchor
+      double tb = cw * (c + 1);
+      int    tS = (int)MathCeil(ta - 1e-9);            // first candle at or after the column start
+      int    s  = g_sA - tS;
+      if(s < 0 || s >= ArraySize(g_rates))
+         continue;                                     // column has not started yet
+      double ao = g_rates[s].open;
+      if(ao <= 0.0)
+         continue;
+
+      DegLine(c, 0, "MidHi",   ta, tb, DegLevel(ao, DegMidOff,  true),  DegMidColor);
+      DegLine(c, 1, "MidLow",  ta, tb, DegLevel(ao, DegMidOff,  false), DegMidColor);
+      DegLine(c, 2, "WeakHi",  ta, tb, DegLevel(ao, DegWeakOff, true),  DegWeakColor);
+      DegLine(c, 3, "WeakLow", ta, tb, DegLevel(ao, DegWeakOff, false), DegWeakColor);
+      DegLine(c, 4, "ULHi",    ta, tb, DegLevel(ao, DegULOff,   true),  DegULColor);
+      DegLine(c, 5, "ULLow",   ta, tb, DegLevel(ao, DegULOff,   false), DegULColor);
+      g_degDone[c] = true;
+
+      if(DebugPrint)
+         PrintFormat("Gann degree column %d: %s open=%.5f midHi=%.5f midLow=%.5f weakHi=%.5f weakLow=%.5f ulHi=%.5f ulLow=%.5f",
+                     c + 1, TimeToString(g_rates[s].time), ao,
+                     DegLevel(ao, DegMidOff, true),  DegLevel(ao, DegMidOff, false),
+                     DegLevel(ao, DegWeakOff, true), DegLevel(ao, DegWeakOff, false),
+                     DegLevel(ao, DegULOff, true),   DegLevel(ao, DegULOff, false));
+     }
+  }
+
 void Rebuild()
   {
    ObjectsDeleteAll(0, PFX);
    ObjectsDeleteAll(0, ARR_PFX);          // arrows are re-created by the scan below
+   ObjectsDeleteAll(0, DEG_PFX);          // degree levels are re-created by DrawDegrees()
+   ArrayResize(g_degDone, 0);
    BuildItems();
    for(int i = 0; i < g_n; i++)
      {
@@ -1134,6 +1221,8 @@ void Update()
    else
       IncrementalUpdate();
 
+   DrawDegrees();                       // draws the columns whose first candle has formed
+
    if(!first && newBar)
       CheckAlerts();
 
@@ -1155,9 +1244,9 @@ int OnInit()
    SetIndexBuffer(12, HiBand, INDICATOR_CALCULATIONS);
    SetIndexBuffer(13, LoBand, INDICATOR_CALCULATIONS);
 
-   if(UserScale <= 0.0)
+   if(UserScale <= 0.0 || DegScale <= 0.0)
      {
-      Print("UserScale must be greater than 0");
+      Print("UserScale and DegScale must be greater than 0");
       return(INIT_PARAMETERS_INCORRECT);
      }
 
@@ -1190,6 +1279,7 @@ void OnDeinit(const int reason)
   {
    ObjectsDeleteAll(0, PFX);
    ObjectsDeleteAll(0, ARR_PFX);
+   ObjectsDeleteAll(0, DEG_PFX);
    ObjectDelete(0, INFO_OBJ);
    ChartRedraw();
   }
