@@ -129,6 +129,11 @@ input color    InpResColor    = clrRed;               // Resistance activated co
 input color    InpBothColor   = clrYellow;            // Both activated colour
 input int      InpHlWidth     = 2;                    // Activated line width
 
+//--- Bias filter ----------------------------------------------------
+input group "Bias filter (hides the opposite signals)"
+input bool     InpBiasOn   = true;                    // Apply the bias filter
+input bool     InpBiasBull = true;                    // Bias: true = BULL (only support / up signals), false = BEAR (only resistance / down signals)
+
 //--- CRSI highlight -------------------------------------------------
 input group "CRSI highlight (line tested while CRSI is near a bound)"
 input bool            InpRsiOn        = true;            // Highlight lines tested while CRSI is near a bound
@@ -716,6 +721,13 @@ int TestItemBar(const SItem &it, const int t)
       CandleOK(InpResFilter, g_rates[s].open, g_rates[s].close))
       r |= 2;
 
+   // bias filter: bull keeps only support tests, bear keeps only resistance tests
+   if(InpBiasOn)
+     {
+      if(InpBiasBull) r &= ~2;
+      else            r &= ~1;
+     }
+
    // CRSI confirmation: resistance test near HighBound, support test near LowBound
    if(InpRsiOn)
      {
@@ -942,6 +954,13 @@ int TestDegBar(const SDeg &d, const int t)
       if(InpResOn && g_rates[s].high > lvl && g_rates[s].close < lvl &&
          CandleOK(InpResFilter, g_rates[s].open, g_rates[s].close))
          r |= 2;
+     }
+
+   // bias filter: bull keeps only the support side (CRSI near LowBound), bear only the resistance side
+   if(InpBiasOn)
+     {
+      if(InpBiasBull) r &= ~2;
+      else            r &= ~1;
      }
 
    int out = 0;
@@ -1181,6 +1200,8 @@ void ShowInfo(const int last)   // last = index of the newest closed bar
    if(Crsi[last] >= hb - InpNearDist)      txt += "  ->  near HIGH bound";
    else if(Crsi[last] <= lb + InpNearDist) txt += "  ->  near LOW bound";
 
+   if(InpBiasOn)
+      txt += InpBiasBull ? "  |  bias: BULL" : "  |  bias: BEAR";
    if(g_srcText != "")
       txt += "  |  square: " + g_srcText;
 
