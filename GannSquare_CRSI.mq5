@@ -9,8 +9,34 @@
 #property version   "1.00"
 #property description "Gann square + CRSI (auto cycle): highlights lines tested while CRSI is near its bounds."
 #property indicator_chart_window
-#property indicator_buffers 8
-#property indicator_plots   0
+#property indicator_buffers 14
+#property indicator_plots   6
+
+//--- daily range level lines (plots 1-6)
+#property indicator_label1  "MidHi"
+#property indicator_type1   DRAW_LINE
+#property indicator_style1  STYLE_SOLID
+#property indicator_width1  2
+#property indicator_label2  "MidLow"
+#property indicator_type2   DRAW_LINE
+#property indicator_style2  STYLE_SOLID
+#property indicator_width2  2
+#property indicator_label3  "WeakHi"
+#property indicator_type3   DRAW_LINE
+#property indicator_style3  STYLE_SOLID
+#property indicator_width3  2
+#property indicator_label4  "WeakLow"
+#property indicator_type4   DRAW_LINE
+#property indicator_style4  STYLE_SOLID
+#property indicator_width4  2
+#property indicator_label5  "ULHi"
+#property indicator_type5   DRAW_LINE
+#property indicator_style5  STYLE_SOLID
+#property indicator_width5  2
+#property indicator_label6  "ULLow"
+#property indicator_type6   DRAW_LINE
+#property indicator_style6  STYLE_SOLID
+#property indicator_width6  2
 
 enum ENUM_CF
   {
@@ -25,6 +51,14 @@ enum ENUM_BOUND_MODE
    BOUND_LEVELS = 1  // RSI levels (upper_ / lower_)
   };
 
+enum ENUM_PRICE_SRC
+  {
+   PS_MANUAL = 0,    // Manual / auto (Start & End price above)
+   PS_MID    = 1,    // MidLow - MidHi
+   PS_WEAK   = 2,    // WeakLow - WeakHi
+   PS_UL     = 3     // ULLow - ULHi
+  };
+
 //--- Square ---------------------------------------------------------
 input group "Square"
 input datetime InpAnchorTime  = D'2026.01.01 00:00';  // Anchor candle (start, bottom-left)
@@ -37,6 +71,21 @@ input color    InpArcColor    = clrWhite;             // Arc colour
 input color    InpBorderColor = clrWhite;             // Border colour
 input int      InpLineWidth   = 1;                    // Line width
 input double   InpEnclosingBarFraction = 8.0;         // Enclosing Bar Fraction
+
+//--- Daily range levels (price source for the square) ---------------
+input group "Daily range levels (price source for the square)"
+input ENUM_PRICE_SRC InpPriceSrc = PS_MID;            // Square bottom/top taken from (Manual = Start/End price above)
+input bool     ShowLevels   = true;                   // Draw the 6 daily level lines
+input double   UserScale    = 1.0;                    // Scale factor (range_open = open * scale)
+input double   Exponent     = 2.0;                    // Power applied to (sqrt(range_open) +/- offset)
+input int      StartHour    = 3;                      // Anchor candle hour (server time)
+input int      StartMinute  = 0;                      // Anchor candle minute
+input int      EndHour      = 23;                     // Last drawn hour (server time)
+input int      EndMinute    = 30;                     // Last drawn minute
+input color    MidColor     = clrDodgerBlue;          // Mid levels color
+input color    WeakColor    = clrGold;                // Weak levels color
+input color    ULColor      = clrTomato;              // UL levels color
+input bool     DebugPrint   = false;                  // Print each day's anchor and levels to the Experts log
 
 //--- Replicas -------------------------------------------------------
 input group "Replicas"
@@ -128,6 +177,14 @@ double   g_W = 0, g_y0 = 0, g_y1 = 0;
 datetime g_lastBar = 0;
 bool     g_built = false;
 int      g_total = 0;            // rates_total of the last OnCalculate
+
+//--- daily range levels
+double   MidHiBuf[], MidLowBuf[], WeakHiBuf[], WeakLowBuf[], ULHiBuf[], ULLowBuf[];
+datetime g_anchorDay    = 0;     // day (00:00) for which the level anchor is set
+double   g_anchorOpen   = 0.0;   // open of the anchor candle
+datetime g_lastPrintDay = 0;     // debug: last day printed
+long     g_lastKey      = 0;     // debug: last (day, source) printed by PairPrices
+string   g_srcText      = "";    // description of the pair currently used by the square
 
 //+------------------------------------------------------------------+
 //| CRSI engine (same logic as CyclicParabolicRSI_AutoCycle)         |
@@ -910,6 +967,9 @@ void ShowInfo(const int last)   // last = index of the newest closed bar
    if(Crsi[last] >= hb - InpNearDist)      txt += "  ->  near HIGH bound";
    else if(Crsi[last] <= lb + InpNearDist) txt += "  ->  near LOW bound";
 
+   if(g_srcText != "")
+      txt += "  |  square: " + g_srcText;
+
    if(ObjectFind(0, INFO_OBJ) < 0)
      {
       ObjectCreate(0, INFO_OBJ, OBJ_LABEL, 0, 0, 0);
@@ -929,6 +989,75 @@ void ShowInfo(const int last)   // last = index of the newest closed bar
 //+------------------------------------------------------------------+
 //| main update (runs once per new candle)                           |
 //+------------------------------------------------------------------+
+//+------------------------------------------------------------------+
+//| daily range levels                                               |
+//+------------------------------------------------------------------+
+// level = (sqrt(open * scale) +/- offset) ^ Exponent / scale
+double LevelPrice(const double anchorOpen, const double off, const bool upper)
+  {
+   double sq = MathSqrt(anchorOpen * UserScale);
+   double v  = upper ? sq + off : sq - off;
+   if(v <= 0.0)
+      return(EMPTY_VALUE);
+   return(MathPow(v, Exponent) / UserScale);
+  }
+
+// first candle at or after time t on timeframe tf
+int FirstBarAtOrAfterTF(const ENUM_TIMEFRAMES tf, const datetime t)
+  {
+   int s = iBarShift(_Symbol, tf, t, false);
+   if(s < 0)
+      return(-1);
+   if(s > 0 && iTime(_Symbol, tf, s) < t)
+      s--;
+   return(s);
+  }
+
+// bottom / top of the selected pair, from the anchor candle's day
+bool PairPrices(double &y0, double &y1)
+  {
+   // intraday charts use their own candles; D1 and above use H1 to find the anchor candle
+   ENUM_TIMEFRAMES tf = (PeriodSeconds() < 86400) ? _Period : PERIOD_H1;
+   datetime day      = InpAnchorTime - (InpAnchorTime % 86400);
+   int      startSec = StartHour * 3600 + StartMinute * 60;
+   int      endSec   = EndHour   * 3600 + EndMinute   * 60;
+   datetime tStart   = day + startSec;
+
+   int s = FirstBarAtOrAfterTF(tf, tStart);
+   if(s < 0)
+      return(false);
+   datetime tb = iTime(_Symbol, tf, s);
+   if(tb < tStart || tb > day + endSec)
+     {
+      if(DebugPrint)
+         Print("Daily levels: no anchor candle between ", TimeToString(tStart), " and ", TimeToString(day + endSec));
+      return(false);
+     }
+   double ao = iOpen(_Symbol, tf, s);
+   if(ao <= 0.0)
+      return(false);
+
+   double off;
+   string nm;
+   if(InpPriceSrc == PS_MID)        { off = 0.618;         nm = "Mid"; }
+   else if(InpPriceSrc == PS_WEAK)  { off = 0.382;         nm = "Weak"; }
+   else                             { off = 0.618 + 0.382; nm = "UL"; }
+
+   y0 = LevelPrice(ao, off, false);
+   y1 = LevelPrice(ao, off, true);
+   if(y0 == EMPTY_VALUE || y1 == EMPTY_VALUE)
+      return(false);
+
+   g_srcText = nm + "Low " + DoubleToString(y0, _Digits) + " - " + nm + "Hi " + DoubleToString(y1, _Digits);
+   long key = (long)day * 10 + (long)InpPriceSrc;
+   if(DebugPrint && key != g_lastKey)
+     {
+      g_lastKey = key;
+      PrintFormat("%s square: anchor open=%.5f  %s", TimeToString(day, TIME_DATE), ao, g_srcText);
+     }
+   return(true);
+  }
+
 bool ComputeGeometry(int &sA, int &sEnd, double &y0, double &y1)
   {
    datetime t0 = iTime(_Symbol, _Period, 0);
@@ -944,6 +1073,15 @@ bool ComputeGeometry(int &sA, int &sEnd, double &y0, double &y1)
       sEnd = FirstBarAtOrAfter(InpEndTime);
    if(sEnd >= sA)
       sEnd = sA - 1;
+
+   // bottom / top of the square taken from one of the daily level pairs
+   if(InpPriceSrc != PS_MANUAL)
+     {
+      if(!PairPrices(y0, y1))
+         return(false);
+      return(MathAbs(y1 - y0) >= _Point);
+     }
+   g_srcText = "";
 
    y0 = (InpStartPrice != 0.0) ? InpStartPrice : iLow(_Symbol, _Period, sA);
    if(InpEndPrice != 0.0)
@@ -1008,14 +1146,36 @@ void Update()
 //+------------------------------------------------------------------+
 int OnInit()
   {
-   SetIndexBuffer(0, Src,    INDICATOR_CALCULATIONS);
-   SetIndexBuffer(1, EmaF,   INDICATOR_CALCULATIONS);
-   SetIndexBuffer(2, EmaS,   INDICATOR_CALCULATIONS);
-   SetIndexBuffer(3, Ppo,    INDICATOR_CALCULATIONS);
-   SetIndexBuffer(4, Avd,    INDICATOR_CALCULATIONS);
-   SetIndexBuffer(5, Crsi,   INDICATOR_CALCULATIONS);
-   SetIndexBuffer(6, HiBand, INDICATOR_CALCULATIONS);
-   SetIndexBuffer(7, LoBand, INDICATOR_CALCULATIONS);
+   SetIndexBuffer(6, Src,    INDICATOR_CALCULATIONS);
+   SetIndexBuffer(7, EmaF,   INDICATOR_CALCULATIONS);
+   SetIndexBuffer(8, EmaS,   INDICATOR_CALCULATIONS);
+   SetIndexBuffer(9, Ppo,    INDICATOR_CALCULATIONS);
+   SetIndexBuffer(10, Avd,    INDICATOR_CALCULATIONS);
+   SetIndexBuffer(11, Crsi,   INDICATOR_CALCULATIONS);
+   SetIndexBuffer(12, HiBand, INDICATOR_CALCULATIONS);
+   SetIndexBuffer(13, LoBand, INDICATOR_CALCULATIONS);
+
+   if(UserScale <= 0.0)
+     {
+      Print("UserScale must be greater than 0");
+      return(INIT_PARAMETERS_INCORRECT);
+     }
+
+   SetIndexBuffer(0, MidHiBuf,   INDICATOR_DATA);
+   SetIndexBuffer(1, MidLowBuf,  INDICATOR_DATA);
+   SetIndexBuffer(2, WeakHiBuf,  INDICATOR_DATA);
+   SetIndexBuffer(3, WeakLowBuf, INDICATOR_DATA);
+   SetIndexBuffer(4, ULHiBuf,    INDICATOR_DATA);
+   SetIndexBuffer(5, ULLowBuf,   INDICATOR_DATA);
+
+   color cols[6] = {MidColor, MidColor, WeakColor, WeakColor, ULColor, ULColor};
+   for(int p = 0; p < 6; p++)
+     {
+      PlotIndexSetInteger(p, PLOT_LINE_COLOR, cols[p]);
+      PlotIndexSetInteger(p, PLOT_DRAW_TYPE, ShowLevels ? DRAW_LINE : DRAW_NONE);
+      PlotIndexSetDouble(p, PLOT_EMPTY_VALUE, EMPTY_VALUE);
+     }
+   IndicatorSetInteger(INDICATOR_DIGITS, _Digits);
 
    ArraySetAsSeries(g_rates, true);
    g_built = false;
@@ -1052,6 +1212,8 @@ int OnCalculate(const int rates_total, const int prev_calculated, const datetime
       ResetState(gS);
       gCommittedTo = -1;
       g_built = false;                 // history (re)loaded: rebuild the square with fresh CRSI values
+      g_anchorDay  = 0;
+      g_anchorOpen = 0.0;
      }
    int from = (prev_calculated > 0) ? prev_calculated - 1 : 0;
 
@@ -1077,6 +1239,44 @@ int OnCalculate(const int rates_total, const int prev_calculated, const datetime
      }
    gCommittedTo = rates_total - 2;
    g_total = rates_total;
+
+   //--- daily range level lines (anchor = open of the first candle at/after StartHour:StartMinute)
+   const int lvStartSec = StartHour * 3600 + StartMinute * 60;
+   const int lvEndSec   = EndHour   * 3600 + EndMinute   * 60;
+   for(int i = from; i < rates_total; i++)
+     {
+      MidHiBuf[i] = MidLowBuf[i] = WeakHiBuf[i] = WeakLowBuf[i] = ULHiBuf[i] = ULLowBuf[i] = EMPTY_VALUE;
+      if(!ShowLevels)
+         continue;
+
+      datetime day = time[i] - (time[i] % 86400);
+      int      tod = (int)(time[i] % 86400);
+
+      if(day != g_anchorDay)            // new day -> forget previous anchor
+        {
+         g_anchorDay  = day;
+         g_anchorOpen = 0.0;
+        }
+      if(g_anchorOpen == 0.0 && tod >= lvStartSec && tod <= lvEndSec)
+         g_anchorOpen = open[i];
+      if(g_anchorOpen == 0.0 || tod < lvStartSec || tod > lvEndSec)
+         continue;
+
+      MidHiBuf[i]   = LevelPrice(g_anchorOpen, 0.618, true);
+      MidLowBuf[i]  = LevelPrice(g_anchorOpen, 0.618, false);
+      WeakHiBuf[i]  = LevelPrice(g_anchorOpen, 0.382, true);
+      WeakLowBuf[i] = LevelPrice(g_anchorOpen, 0.382, false);
+      ULHiBuf[i]    = LevelPrice(g_anchorOpen, 0.618 + 0.382, true);
+      ULLowBuf[i]   = LevelPrice(g_anchorOpen, 0.618 + 0.382, false);
+
+      if(DebugPrint && g_lastPrintDay != day)
+        {
+         g_lastPrintDay = day;
+         PrintFormat("%s anchor=%.5f midHi=%.5f midLow=%.5f weakHi=%.5f weakLow=%.5f ulHi=%.5f ulLow=%.5f",
+                     TimeToString(day, TIME_DATE), g_anchorOpen,
+                     MidHiBuf[i], MidLowBuf[i], WeakHiBuf[i], WeakLowBuf[i], ULHiBuf[i], ULLowBuf[i]);
+        }
+     }
 
    ShowInfo(rates_total - 2);
    Update();
