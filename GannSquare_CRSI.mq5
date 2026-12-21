@@ -65,6 +65,12 @@ enum ENUM_DEG_TEST
    DT_SMART = 1      // Same rules as the smart lines (support / resistance test)
   };
 
+//--- Instance -------------------------------------------------------
+input group "Instance (run several copies on the same chart)"
+input long     InpMagic       = 0;                    // Magic number (0 = none). Part of every object name; stable across reloads
+input string   InpInstance    = "";                   // Instance name (empty = automatic unique id). Use a different name per copy
+input int      InpInfoY       = 20;                   // Info text Y position in pixels (use a different value per copy)
+
 //--- Square ---------------------------------------------------------
 input group "Square"
 input datetime InpAnchorTime  = D'2026.01.01 00:00';  // Anchor candle (start, bottom-left)
@@ -148,6 +154,15 @@ input bool            InpArrowOn      = true;            // Mark the candle with
 input int             InpArrowWidth   = 2;               // Arrow size (1-5)
 input bool            InpShowInfo     = true;            // Show CRSI / bounds text on the chart
 
+//--- R:R box ---------------------------------------------------------
+input group "R:R box (drawn with every CRSI-confirmed arrow)"
+input bool     InpBoxOn          = true;                 // Draw an R:R box at each confirmed signal (buy box = bull, sell box = bear)
+input double   InpBoxStopFrac    = 0.5;                  // Stop distance = this x signal candle range (0.5 = half)
+input double   InpBoxTpMult      = 1.0;                  // Take-profit distance = this x signal candle range
+input int      InpBoxBars        = 3;                    // Box width in candles
+input color    InpBoxRewardColor = C'22,101,52';         // Reward zone colour
+input color    InpBoxRiskColor   = C'127,29,29';         // Risk zone colour
+
 //--- CRSI engine ----------------------------------------------------
 input group "CRSI / dominant cycle (avdomcycle)"
 input ENUM_APPLIED_PRICE InpSource      = PRICE_CLOSE; // Source
@@ -176,10 +191,11 @@ double g_top[5]    = {0.125, 0.2, 0.25, 1.0 / 3.0, 0.5};
 double g_right[5]  = {0.5, 1.0 / 3.0, 0.25, 0.2, 0.125};
 double g_radii[10] = {0.20, 0.28, 0.30, 0.40, 0.445, 0.60, 0.63, 0.80, 0.825, 1.00};
 
-const string PFX      = "GannSq1_";
-const string INFO_OBJ = "GannSqInfo1_label";
-const string ARR_PFX  = "GannSqArr1_";
-const string DEG_PFX  = "GannDeg1_";
+string PFX      = "GannSq1_";
+string INFO_OBJ = "GannSqInfo_label";
+string ARR_PFX  = "GannSqArr_";
+string DEG_PFX  = "GannDeg_";
+string BOX_PFX  = "GannBox_";
 
 //--- One drawn line / arc. Coordinates are (bars from anchor, price). ---
 struct SItem
@@ -212,6 +228,7 @@ double   g_anchorOpen   = 0.0;   // open of the anchor candle
 datetime g_lastPrintDay = 0;     // debug: last day printed
 long     g_lastKey      = 0;     // debug: last (day, source) printed by PairPrices
 string   g_srcText      = "";    // description of the pair currently used by the square
+string   g_tag          = "";    // instance name shown in alerts / short name (empty = automatic id)
 bool     g_degDone[];            // per replica column: degree levels already drawn
 
 //--- one drawn degree line (for candle tests / highlighting)
@@ -672,10 +689,68 @@ datetime RelTime(const double t)   // t = bars from anchor
    return(ShiftToTime((double)g_sA - t));
   }
 
+// one rectangle of the R:R box
+void MakeBoxRect(const string nm, const datetime t1, const double p1, const datetime t2, const double p2,
+                 const color clr, const string tip)
+  {
+   if(!ObjectCreate(0, nm, OBJ_RECTANGLE, 0, t1, p1, t2, p2))
+      return;
+   ObjectSetInteger(0, nm, OBJPROP_COLOR, clr);
+   ObjectSetInteger(0, nm, OBJPROP_FILL, true);
+   ObjectSetInteger(0, nm, OBJPROP_BACK, true);
+   ObjectSetInteger(0, nm, OBJPROP_WIDTH, 1);
+   ObjectSetInteger(0, nm, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, nm, OBJPROP_HIDDEN, true);
+   ObjectSetString(0, nm, OBJPROP_TOOLTIP, tip);
+  }
+
+// R:R box for the signal candle at shift s. Entry = candle close, stop = InpBoxStopFrac x candle range,
+// take profit = InpBoxTpMult x candle range. Bull (support) = buy box, bear (resistance) = sell box.
+// The box starts on the next candle and is InpBoxBars candles wide.
+void MarkBox(const int s, const bool support)
+  {
+   if(!InpBoxOn || s < 1 || s >= ArraySize(g_rates))
+      return;
+   double rng = g_rates[s].high - g_rates[s].low;
+   if(rng <= 0.0)
+      return;
+   string key = BOX_PFX + (support ? "B_" : "S_") + IntegerToString((long)g_rates[s].time);
+   if(ObjectFind(0, key + "_tp") >= 0)
+      return;                                           // already drawn for this candle
+
+   double entry = g_rates[s].close;
+   double slD   = rng * InpBoxStopFrac;
+   double tpD   = rng * InpBoxTpMult;
+   double sl    = support ? entry - slD : entry + slD;
+   double tp    = support ? entry + tpD : entry - tpD;
+   datetime t1  = ShiftToTime((double)(s - 1));
+   datetime t2  = ShiftToTime((double)(s - 1 - MathMax(1, InpBoxBars)));
+
+   string dir  = support ? "BUY" : "SELL";
+   string info = dir + "  entry " + DoubleToString(entry, _Digits) + "  SL " + DoubleToString(sl, _Digits) +
+                 "  TP " + DoubleToString(tp, _Digits);
+   MakeBoxRect(key + "_tp", t1, entry, t2, tp, InpBoxRewardColor, info);
+   MakeBoxRect(key + "_sl", t1, entry, t2, sl, InpBoxRiskColor, info);
+
+   string nm = key + "_txt";
+   if(ObjectCreate(0, nm, OBJ_TEXT, 0, t1, entry))
+     {
+      double rr = (slD > 0.0) ? tpD / slD : 0.0;
+      ObjectSetString(0, nm, OBJPROP_TEXT, dir + "  R:R " + DoubleToString(rr, 1));
+      ObjectSetInteger(0, nm, OBJPROP_COLOR, clrWhite);
+      ObjectSetInteger(0, nm, OBJPROP_FONTSIZE, 8);
+      ObjectSetInteger(0, nm, OBJPROP_ANCHOR, ANCHOR_LEFT_LOWER);
+      ObjectSetInteger(0, nm, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, nm, OBJPROP_HIDDEN, true);
+      ObjectSetString(0, nm, OBJPROP_TOOLTIP, info);
+     }
+  }
+
 // arrow on the candle at shift s where a CRSI-confirmed test happened
 // support (CRSI near LowBound): up arrow under the candle; resistance (CRSI near HighBound): down arrow above it
 void MarkArrow(const int s, const bool support, const string what = "Gann")
   {
+   MarkBox(s, support);                 // R:R box at the same signal (independent of the arrow switch)
    if(!InpArrowOn)
       return;
    datetime t  = g_rates[s].time;
@@ -1099,6 +1174,7 @@ void Rebuild()
    ObjectsDeleteAll(0, PFX);
    ObjectsDeleteAll(0, ARR_PFX);          // arrows are re-created by the scan below
    ObjectsDeleteAll(0, DEG_PFX);          // degree levels are re-created by DrawDegrees()
+   ObjectsDeleteAll(0, BOX_PFX);          // R:R boxes are re-created by the scans
    ArrayResize(g_degDone, 0);
    g_degN = 0;
    ArrayResize(g_deg, 0);
@@ -1132,8 +1208,9 @@ void IncrementalUpdate()
 //+------------------------------------------------------------------+
 //| alerts                                                           |
 //+------------------------------------------------------------------+
-void Notify(const string msg)
+void Notify(const string text)
   {
+   string msg = (g_tag != "") ? "[" + g_tag + "] " + text : text;
    if(InpPopup)
       Alert(msg);
    if(InpPush)
@@ -1211,7 +1288,7 @@ void ShowInfo(const int last)   // last = index of the newest closed bar
       ObjectSetInteger(0, INFO_OBJ, OBJPROP_CORNER, CORNER_LEFT_UPPER);
       ObjectSetInteger(0, INFO_OBJ, OBJPROP_ANCHOR, ANCHOR_LEFT_UPPER);
       ObjectSetInteger(0, INFO_OBJ, OBJPROP_XDISTANCE, 10);
-      ObjectSetInteger(0, INFO_OBJ, OBJPROP_YDISTANCE, 20);
+      ObjectSetInteger(0, INFO_OBJ, OBJPROP_YDISTANCE, InpInfoY);
       ObjectSetInteger(0, INFO_OBJ, OBJPROP_SELECTABLE, false);
       ObjectSetInteger(0, INFO_OBJ, OBJPROP_HIDDEN, true);
       ObjectSetInteger(0, INFO_OBJ, OBJPROP_FONTSIZE, 10);
@@ -1393,6 +1470,26 @@ int OnInit()
    SetIndexBuffer(12, HiBand, INDICATOR_CALCULATIONS);
    SetIndexBuffer(13, LoBand, INDICATOR_CALCULATIONS);
 
+   // unique object-name prefixes per instance, so several copies can share one chart
+   // (a trailing "_" ends every prefix, so "1" never matches "12"; "_" inside a user name is replaced)
+   string id = InpInstance;
+   StringTrimLeft(id);
+   StringTrimRight(id);
+   StringReplace(id, "_", "-");
+   g_tag = id;
+   string mg = (InpMagic != 0) ? IntegerToString(InpMagic) : "";
+   if(g_tag == "" && mg != "")
+      g_tag = mg;
+   if(id == "")
+      id = (mg != "") ? "" : IntegerToString((long)(GetMicrosecondCount() % 100000000));
+   if(mg != "")
+      id = (id == "") ? "M" + mg : "M" + mg + "-" + id;   // magic number is always part of the id
+   PFX      = "GannSq1_"    + id + "_";
+   INFO_OBJ = "GannSqInfo_" + id;
+   ARR_PFX  = "GannSqArr_"  + id + "_";
+   DEG_PFX  = "GannDeg_"    + id + "_";
+   BOX_PFX  = "GannBox_"    + id + "_";
+
    if(UserScale <= 0.0 || DegScale <= 0.0)
      {
       Print("UserScale and DegScale must be greater than 0");
@@ -1420,7 +1517,7 @@ int OnInit()
    g_lastBar = 0;
    ResetState(gS);
    gCommittedTo = -1;
-   IndicatorSetString(INDICATOR_SHORTNAME, "Gann Square + CRSI");
+   IndicatorSetString(INDICATOR_SHORTNAME, (g_tag != "") ? "Gann Square + CRSI [" + g_tag + "]" : "Gann Square + CRSI");
    return(INIT_SUCCEEDED);
   }
 
@@ -1429,6 +1526,7 @@ void OnDeinit(const int reason)
    ObjectsDeleteAll(0, PFX);
    ObjectsDeleteAll(0, ARR_PFX);
    ObjectsDeleteAll(0, DEG_PFX);
+   ObjectsDeleteAll(0, BOX_PFX);
    ObjectDelete(0, INFO_OBJ);
    ChartRedraw();
   }
