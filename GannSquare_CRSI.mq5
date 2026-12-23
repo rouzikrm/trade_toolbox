@@ -9,7 +9,7 @@
 #property version   "1.00"
 #property description "Gann square + CRSI (auto cycle): highlights lines tested while CRSI is near its bounds."
 #property indicator_chart_window
-#property indicator_buffers 14
+#property indicator_buffers 21
 #property indicator_plots   6
 
 //--- daily range level lines (plots 1-6)
@@ -59,6 +59,12 @@ enum ENUM_PRICE_SRC
    PS_UL     = 3     // ULLow - ULHi
   };
 
+enum ENUM_CCV_MODE
+  {
+   CCV_BANDS    = 0, // Band rule (CCV candle close vs high / low band)
+   CCV_EXTREMUM = 1  // Latest extremum rule (rising / declining vs the last band break)
+  };
+
 enum ENUM_DEG_TEST
   {
    DT_TOUCH = 0,     // Candle range touches the line
@@ -94,9 +100,9 @@ input int      StartHour    = 3;                      // Anchor candle hour (ser
 input int      StartMinute  = 0;                      // Anchor candle minute
 input int      EndHour      = 23;                     // Last drawn hour (server time)
 input int      EndMinute    = 30;                     // Last drawn minute
-input color    MidColor     = clrDodgerBlue;          // Mid levels color
-input color    WeakColor    = clrGold;                // Weak levels color
-input color    ULColor      = clrTomato;              // UL levels color
+input color    MidColor     = clrAzure;          // Mid levels color
+input color    WeakColor    = clrBrown;                // Weak levels color
+input color    ULColor      = clrCrimson;              // UL levels color
 input bool     DebugPrint   = false;                  // Print each day's anchor and levels to the Experts log
 
 //--- Gann degree price projection (one set per replica column) ------
@@ -130,6 +136,7 @@ input bool     InpSupOn       = true;                 // Support test: low < lin
 input ENUM_CF  InpSupFilter   = CF_BEARISH;           // Support test candle type
 input bool     InpResOn       = true;                 // Resistance test: high > line > close
 input ENUM_CF  InpResFilter   = CF_BULLISH;           // Resistance test candle type
+input bool     useHighLow     = false;                // Pass the candle's High and Low (instead of Open and Close) to the candle type filter
 input color    InpSupColor    = clrLime;              // Support activated colour
 input color    InpResColor    = clrRed;               // Resistance activated colour
 input color    InpBothColor   = clrYellow;            // Both activated colour
@@ -157,8 +164,8 @@ input bool            InpShowInfo     = true;            // Show CRSI / bounds t
 //--- R:R box ---------------------------------------------------------
 input group "R:R box (drawn with every CRSI-confirmed arrow)"
 input bool     InpBoxOn          = true;                 // Draw an R:R box at each confirmed signal (buy box = bull, sell box = bear)
-input double   InpBoxStopFrac    = 0.5;                  // Stop distance = this x signal candle range (0.5 = half)
-input double   InpBoxTpMult      = 1.0;                  // Take-profit distance = this x signal candle range
+input double   InpBoxStopFrac    = 1.0;                  // Stop distance = this x signal candle range (1.0 = same size as the candle)
+input double   InpBoxTpMult      = 2.0;                  // Take-profit distance = this x signal candle range (2.0 = R:R of 1:2)
 input int      InpBoxBars        = 3;                    // Box width in candles
 input color    InpBoxRewardColor = C'22,101,52';         // Reward zone colour
 input color    InpBoxRiskColor   = C'127,29,29';         // Risk zone colour
@@ -173,9 +180,18 @@ input int                InpZigPeriod   = 20;          // ZigZag period (zigperi
 input int                InpFallback    = 20;          // domcycle used until avdomcycle exists
 input int                InpMinCycle    = 4;           // Minimum domcycle
 input int                InpMaxCycle    = 200;         // Maximum domcycle
-input bool               half_cycle     = true;        // Use half of the domcycle
+input bool               half_cycle     = false;        // Use half of the domcycle
+input bool               quarter_cycle     = false;        // Use half of the domcycle
 input int                upper_         = 70;          // RSI upper level
 input int                lower_         = 30;          // RSI lower level
+
+//--- CCV (cumulative volume delta with cyclic bands) ------------------
+input group "CCV confirmation (cumulative volume delta + cyclic bands)"
+input bool                InpCcvOn       = true;         // Require CCV confirmation together with CRSI (arrows, highlights, boxes, alerts)
+input ENUM_CCV_MODE       InpCcvMode     = CCV_EXTREMUM; // CCV rule
+input ENUM_APPLIED_VOLUME InpCcvVolume   = VOLUME_TICK;  // CCV volume type
+input double              InpCcvLevel    = 10.0;         // CCV band level (percent)
+input int                 InpCcvMinMem   = 2;            // CCV minimum lookback (bars)
 
 //--- Alerts ---------------------------------------------------------
 input group "Alerts (fire when a candle closes and activated a line)"
@@ -251,6 +267,7 @@ int      g_degN = 0;
 #define MAX_ARRAY_SIZE 15
 
 double Src[], EmaF[], EmaS[], Ppo[], Avd[], Crsi[], HiBand[], LoBand[];   // indexed chronologically (0 = oldest)
+double CvdAbs[], CcvO[], CcvUp[], CcvDn[], ExtVal[], ExtDir[], ExtKind[];                               // CCV: |rolling delta| (= candle close), candle open, bands
 
 struct Tracker
   {
@@ -494,6 +511,8 @@ void CrsiBar(const int i, const double &cl[])
    int dc = DomCycle(Avd[i]);
    if(half_cycle)
       dc = DomCycle(Avd[i]) / 2;
+   if(quarter_cycle)
+      dc = DomCycle(Avd[i]) / 4;
    int cyclelen = MathMax(1, dc / 2);
    int memory   = dc * 2;
 
@@ -523,11 +542,135 @@ void CrsiBar(const int i, const double &cl[])
    LoBand[i] = lmin;
   }
 
+
+//+------------------------------------------------------------------+
+//| CCV: rolling cumulative volume delta with cyclic bands           |
+//| (port of Volume_Cyclic_Bands, closed bars only)                  |
+//+------------------------------------------------------------------+
+int CcvMemory(const double avd)
+  {
+   int m = (avd > 0.0) ? (int)MathFloor(avd) : InpDetrendLen;
+   return MathMax(MathMax(1, InpCcvMinMem), m);
+  }
+
+void CcvBands(const int i, const int memory, double &db, double &ub)
+  {
+   double t[];
+   ArrayResize(t, memory);
+   for(int k = 0; k < memory; k++)
+      t[k] = CvdAbs[i - k];
+   ArraySort(t);                           // ascending
+
+   double lmin  = t[0];
+   double lmax  = t[memory - 1];
+   double mstep = (lmax - lmin) / 100.0;
+   double aperc = InpCcvLevel / 100.0;
+
+   db = 0.0;
+   int below = 0;
+   for(int q = 0; q <= 100; q++)
+     {
+      double test = lmin + mstep * q;
+      while(below < memory && t[below] < test) below++;
+      if((double)below / memory >= aperc) { db = test; break; }
+     }
+
+   ub = 0.0;
+   int first = memory;
+   for(int q = 0; q <= 100; q++)
+     {
+      double test = lmax - mstep * q;
+      while(first > 0 && t[first - 1] >= test) first--;
+      if((double)(memory - first) / memory >= aperc) { ub = test; break; }
+     }
+  }
+
+void CcvBar(const int i, const double &op[], const double &cl[], const long &tv[], const long &rv[])
+  {
+   CvdAbs[i] = EMPTY_VALUE;
+   CcvO[i]   = EMPTY_VALUE;
+   CcvUp[i]  = EMPTY_VALUE;
+   CcvDn[i]  = EMPTY_VALUE;
+   // latest extremum state carries over from the previous bar
+   ExtVal[i]  = (i > 0) ? ExtVal[i - 1]  : EMPTY_VALUE;   // CCV value of the latest band break
+   ExtDir[i]  = (i > 0) ? ExtDir[i - 1]  : 0.0;           // +1 bullish candle, -1 bearish candle, 0 flat
+   ExtKind[i] = (i > 0) ? ExtKind[i - 1] : 0.0;           // +1 above the high band, -1 below the low band
+
+   int memory = CcvMemory(Avd[i]);
+   if(i < memory - 1)
+      return;
+
+   double sum = 0.0;
+   for(int k = i - memory + 1; k <= i; k++)
+     {
+      double v = (double)(InpCcvVolume == VOLUME_REAL ? rv[k] : tv[k]);
+      if(cl[k] > op[k])      sum += v;
+      else if(cl[k] < op[k]) sum -= v;
+     }
+   CvdAbs[i] = MathAbs(sum);
+   CcvO[i]   = (i > 0 && CvdAbs[i - 1] != EMPTY_VALUE) ? CvdAbs[i - 1] : CvdAbs[i];
+
+   for(int k = i - memory + 1; k <= i; k++)
+      if(CvdAbs[k] == EMPTY_VALUE)
+         return;                           // bands need a full window of valid values
+   double db, ub;
+   CcvBands(i, memory, db, ub);
+   CcvDn[i] = db;
+   CcvUp[i] = ub;
+
+   // extremum: CCV closed beyond a band -> remember its value and whether the candle was bullish or bearish
+   bool above = (CvdAbs[i] > ub);
+   bool below = (CvdAbs[i] < db);
+   if(above || below)
+     {
+      ExtVal[i]  = CvdAbs[i];
+      ExtDir[i]  = (CvdAbs[i] > CcvO[i]) ? 1.0 : (CvdAbs[i] < CcvO[i]) ? -1.0 : 0.0;
+      ExtKind[i] = above ? 1.0 : -1.0;
+     }
+  }
+
+// CCV confirmation for the closed candle at shift s.
+// support (buy):      bearish CCV candle closing over the high band  OR  bullish CCV candle closing under the low band
+// resistance (sell):  bullish CCV candle closing over the high band  OR  bearish CCV candle closing under the low band
+bool CcvOk(const int s, const bool support)
+  {
+   if(!InpCcvOn)
+      return(true);
+   int idx = g_total - 1 - s;
+   if(idx < 1 || idx > g_total - 2)
+      return(false);
+   if(InpCcvMode == CCV_EXTREMUM)
+     {
+      // compare the signal candle with the latest extremum that happened BEFORE it
+      if(idx < 2 || CvdAbs[idx] == EMPTY_VALUE || CcvO[idx] == EMPTY_VALUE || ExtVal[idx - 1] == EMPTY_VALUE)
+         return(false);
+      double v  = CvdAbs[idx];
+      double ex = ExtVal[idx - 1];
+      bool up   = (v > ex);                          // rising  vs the extremum
+      bool down = (v < ex);                          // declining vs the extremum
+      bool bl   = (v > CcvO[idx]);
+      bool br   = (v < CcvO[idx]);
+      if(support)                                    // buy:  A rising bullish  |  B declining bearish
+         return((up && bl) || (down && br));
+      return((up && br) || (down && bl));            // sell: A rising bearish  |  B declining bullish
+     }
+   if(CvdAbs[idx] == EMPTY_VALUE || CcvO[idx] == EMPTY_VALUE || CcvUp[idx] == EMPTY_VALUE || CcvDn[idx] == EMPTY_VALUE)
+      return(false);
+   double c = CvdAbs[idx];
+   bool bull = (c > CcvO[idx]);
+   bool bear = (c < CcvO[idx]);
+   if(support)
+      return((bear && c < CcvUp[idx]) || (bull && c < CcvDn[idx]));
+   return((bull && c < CcvUp[idx]) || (bear && c < CcvDn[idx]));
+  }
+
 // is CRSI near HighBound (res = true) / LowBound (res = false) on the closed candle at shift s ?
 bool RsiNear(const int s, const bool res)
   {
    int idx = g_total - 1 - s;
    if(idx < 1 || idx > g_total - 2)
+      return(false);
+   if(!CcvOk(s, !res))                  // CCV must confirm as well (res = sell, !res = buy)
       return(false);
    double c = Crsi[idx];
    if(res)
@@ -626,6 +769,14 @@ bool CandleOK(const ENUM_CF f, const double o, const double c)
    if(f == CF_BEARISH)
       return(c < o);
    return(c > o);
+  }
+
+// candle type filter on the candle at shift s: Open/Close by default, High/Low when useHighLow is set
+bool CandleOKAt(const ENUM_CF f, const int s)
+  {
+   if(useHighLow)
+      return(CandleOK(f, g_rates[s].high, g_rates[s].low));
+   return(CandleOK(f, g_rates[s].open, g_rates[s].close));
   }
 
 // position of a line inside a unit cell at horizontal fraction u; false if the line does not reach u
@@ -790,10 +941,10 @@ int TestItemBar(const SItem &it, const int t)
    double lvl = it.oy + it.ch * f;
    int r = 0;
    if(InpSupOn && g_rates[s].low < lvl && g_rates[s].close > lvl &&
-      CandleOK(InpSupFilter, g_rates[s].open, g_rates[s].close))
+      CandleOKAt(InpSupFilter, s))
       r |= 1;
    if(InpResOn && g_rates[s].high > lvl && g_rates[s].close < lvl &&
-      CandleOK(InpResFilter, g_rates[s].open, g_rates[s].close))
+      CandleOKAt(InpResFilter, s))
       r |= 2;
 
    // bias filter: bull keeps only support tests, bear keeps only resistance tests
@@ -1024,10 +1175,10 @@ int TestDegBar(const SDeg &d, const int t)
    else
      {
       if(InpSupOn && g_rates[s].low < lvl && g_rates[s].close > lvl &&
-         CandleOK(InpSupFilter, g_rates[s].open, g_rates[s].close))
+         CandleOKAt(InpSupFilter, s))
          r |= 1;
       if(InpResOn && g_rates[s].high > lvl && g_rates[s].close < lvl &&
-         CandleOK(InpResFilter, g_rates[s].open, g_rates[s].close))
+         CandleOKAt(InpResFilter, s))
          r |= 2;
      }
 
@@ -1277,6 +1428,22 @@ void ShowInfo(const int last)   // last = index of the newest closed bar
    if(Crsi[last] >= hb - InpNearDist)      txt += "  ->  near HIGH bound";
    else if(Crsi[last] <= lb + InpNearDist) txt += "  ->  near LOW bound";
 
+   if(InpCcvOn)
+     {
+      if(CvdAbs[last] != EMPTY_VALUE && CcvUp[last] != EMPTY_VALUE && CcvDn[last] != EMPTY_VALUE)
+         txt += "  |  CCV " + DoubleToString(CvdAbs[last], 0) + " (" + (CvdAbs[last] > CcvO[last] ? "bull" : CvdAbs[last] < CcvO[last] ? "bear" : "flat") +
+                ")  hi " + DoubleToString(CcvUp[last], 0) + "  lo " + DoubleToString(CcvDn[last], 0);
+      else
+         txt += "  |  CCV n/a";
+      if(InpCcvMode == CCV_EXTREMUM)
+        {
+         if(ExtVal[last] != EMPTY_VALUE)
+            txt += "  |  last extremum " + DoubleToString(ExtVal[last], 0) + " (" + (ExtDir[last] > 0 ? "bull" : ExtDir[last] < 0 ? "bear" : "flat") +
+                   ", " + (ExtKind[last] > 0 ? "above high band" : "below low band") + ")";
+         else
+            txt += "  |  last extremum n/a";
+        }
+     }
    if(InpBiasOn)
       txt += InpBiasBull ? "  |  bias: BULL" : "  |  bias: BEAR";
    if(g_srcText != "")
@@ -1469,6 +1636,13 @@ int OnInit()
    SetIndexBuffer(11, Crsi,   INDICATOR_CALCULATIONS);
    SetIndexBuffer(12, HiBand, INDICATOR_CALCULATIONS);
    SetIndexBuffer(13, LoBand, INDICATOR_CALCULATIONS);
+   SetIndexBuffer(14, CvdAbs, INDICATOR_CALCULATIONS);
+   SetIndexBuffer(15, CcvO,   INDICATOR_CALCULATIONS);
+   SetIndexBuffer(16, CcvUp,  INDICATOR_CALCULATIONS);
+   SetIndexBuffer(17, CcvDn,  INDICATOR_CALCULATIONS);
+   SetIndexBuffer(18, ExtVal, INDICATOR_CALCULATIONS);
+   SetIndexBuffer(19, ExtDir, INDICATOR_CALCULATIONS);
+   SetIndexBuffer(20, ExtKind,INDICATOR_CALCULATIONS);
 
    // unique object-name prefixes per instance, so several copies can share one chart
    // (a trailing "_" ends every prefix, so "1" never matches "12"; "_" inside a user name is replaced)
@@ -1543,6 +1717,8 @@ int OnCalculate(const int rates_total, const int prev_calculated, const datetime
    ArraySetAsSeries(high, false);
    ArraySetAsSeries(low, false);
    ArraySetAsSeries(close, false);
+   ArraySetAsSeries(tick_volume, false);
+   ArraySetAsSeries(volume, false);
 
    if(prev_calculated <= 0)
      {
@@ -1573,6 +1749,7 @@ int OnCalculate(const int rates_total, const int prev_calculated, const datetime
       Step(gS, i);
       Avd[i] = gS.avdomcycle;
       CrsiBar(i, close);
+      CcvBar(i, open, close, tick_volume, volume);
      }
    gCommittedTo = rates_total - 2;
    g_total = rates_total;
