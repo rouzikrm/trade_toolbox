@@ -9,8 +9,8 @@
 #property version   "1.00"
 #property description "Gann square + CRSI (auto cycle): highlights lines tested while CRSI is near its bounds."
 #property indicator_chart_window
-#property indicator_buffers 21
-#property indicator_plots   6
+#property indicator_buffers 25
+#property indicator_plots   9
 
 //--- daily range level lines (plots 1-6)
 #property indicator_label1  "MidHi"
@@ -65,6 +65,12 @@ enum ENUM_CCV_MODE
    CCV_EXTREMUM = 1  // Latest extremum rule (rising / declining vs the last band break)
   };
 
+enum ENUM_FLD_MODE
+  {
+   FLD_CURRENT    = 0,   // Current cycle: whole line uses one shift
+   FLD_HISTORICAL = 1    // Historical: each bar keeps its own shift
+  };
+
 enum ENUM_DEG_TEST
   {
    DT_TOUCH = 0,     // Candle range touches the line
@@ -100,9 +106,9 @@ input int      StartHour    = 3;                      // Anchor candle hour (ser
 input int      StartMinute  = 0;                      // Anchor candle minute
 input int      EndHour      = 23;                     // Last drawn hour (server time)
 input int      EndMinute    = 30;                     // Last drawn minute
-input color    MidColor     = clrAzure;          // Mid levels color
-input color    WeakColor    = clrBrown;                // Weak levels color
-input color    ULColor      = clrCrimson;              // UL levels color
+input color    MidColor     = clrDodgerBlue;          // Mid levels color
+input color    WeakColor    = clrGold;                // Weak levels color
+input color    ULColor      = clrTomato;              // UL levels color
 input bool     DebugPrint   = false;                  // Print each day's anchor and levels to the Experts log
 
 //--- Gann degree price projection (one set per replica column) ------
@@ -194,6 +200,29 @@ input double              InpCcvLevel    = 10.0;         // CCV band level (perc
 input int                 InpCcvMinMem   = 2;            // CCV minimum lookback (bars)
 
 //--- Alerts ---------------------------------------------------------
+//--- FLD --------------------------------------------------------------
+input group "FLD - Future Line of Demarcation (shifted by the dominant cycle)"
+input bool               InpFldOn         = true;           // Draw the FLD lines
+input int                InpFldMAPeriod   = 1;              // MA period (1 = price itself)
+input ENUM_MA_METHOD     InpFldMAMethod   = MODE_SMA;       // MA method
+input ENUM_APPLIED_PRICE InpFldMAPrice    = PRICE_MEDIAN;   // MA price
+input ENUM_FLD_MODE      InpFldMode       = FLD_CURRENT;    // Shift mode
+input double             InpFldMult1      = 0.5;            // Line 1: cycle multiplier
+input double             InpFldMult2      = 1.0;            // Line 2: cycle multiplier
+input double             InpFldMult3      = 2.0;            // Line 3: cycle multiplier
+input color              InpFldColor1     = clrDodgerBlue;  // Line 1 color
+input color              InpFldColor2     = clrOrange;      // Line 2 color
+input color              InpFldColor3     = clrMagenta;     // Line 3 color
+input int                InpFldWidth      = 1;              // Line width
+input bool               InpFldChartShift = true;           // Turn on chart shift (show the future area)
+input bool               InpFldTouchOn    = true;           // Mark where a FLD peak / trough touches a Gann line
+input double             InpFldTolMult    = 0.25;           // Touch tolerance = this x average candle range (last 20 candles)
+input int                InpFldPivotBars  = 3;              // Bars on each side that define a peak / trough
+input bool               InpFldTroughs    = true;           // Also mark troughs (false = peaks only)
+input int                InpFldScanBars   = 500;            // How many bars back are scanned for touches
+input color              InpFldHitColor   = clrGold;        // Touch marker colour
+input int                InpFldHitWidth   = 3;              // Touch marker size (1-5)
+
 input group "Alerts (fire when a candle closes and activated a line)"
 input bool     InpAlertRes    = true;                 // Alert on resistance activation
 input bool     InpAlertSup    = false;                // Alert on support activation
@@ -212,6 +241,7 @@ string INFO_OBJ = "GannSqInfo_label";
 string ARR_PFX  = "GannSqArr_";
 string DEG_PFX  = "GannDeg_";
 string BOX_PFX  = "GannBox_";
+string FLD_PFX  = "GannFld_";
 
 //--- One drawn line / arc. Coordinates are (bars from anchor, price). ---
 struct SItem
@@ -236,6 +266,13 @@ double   g_W = 0, g_y0 = 0, g_y1 = 0;
 datetime g_lastBar = 0;
 bool     g_built = false;
 int      g_total = 0;            // rates_total of the last OnCalculate
+
+//--- FLD
+double Fld1[], Fld2[], Fld3[];       // plotted lines
+double Ma[];                         // moving average of the chosen price
+int    g_fldHandle = INVALID_HANDLE;
+int    g_fldShift[3] = {0, 0, 0};    // current shift of each line, in bars
+datetime g_fldScanBar = 0;            // candle on which the touch scan last ran
 
 //--- daily range levels
 double   MidHiBuf[], MidLowBuf[], WeakHiBuf[], WeakLowBuf[], ULHiBuf[], ULLowBuf[];
@@ -1444,6 +1481,8 @@ void ShowInfo(const int last)   // last = index of the newest closed bar
             txt += "  |  last extremum n/a";
         }
      }
+   if(InpFldOn)
+      txt += "  |  FLD shift " + IntegerToString(g_fldShift[0]) + " / " + IntegerToString(g_fldShift[1]) + " / " + IntegerToString(g_fldShift[2]) + " bars";
    if(InpBiasOn)
       txt += InpBiasBull ? "  |  bias: BULL" : "  |  bias: BEAR";
    if(g_srcText != "")
@@ -1624,25 +1663,245 @@ void Update()
   }
 
 //+------------------------------------------------------------------+
+//| FLD (port of FLD_Dominant_Cycle)                                 |
+//+------------------------------------------------------------------+
+// cycle length -> shift in bars (0 = no cycle yet)
+int ShiftBars(const double cycle, const double mult)
+  {
+   if(cycle <= 0.0 || mult <= 0.0)
+      return(0);
+   return(MathMax(1, (int)MathRound(cycle * mult)));
+  }
+
+// buffer index i is displayed at bar t = i + nNow (PLOT_SHIFT)
+void FillLine(double &buf[], const int from, const int last, const int nNow, const double mult)
+  {
+   for(int i = from; i <= last; i++)
+     {
+      int j = i;                       // MA bar shown by this element
+      if(nNow == 0)
+         j = -1;
+      else if(InpFldMode == FLD_HISTORICAL)
+        {
+         int t = i + nNow;
+         if(t <= last)
+           {
+            // shift that was known when bar t opened
+            int n = (t > 0) ? ShiftBars(Avd[t - 1], mult) : 0;
+            j = (n > 0) ? t - n : -1;
+           }
+        }
+      buf[i] = (j >= 0) ? Ma[j] : EMPTY_VALUE;
+     }
+  }
+
+void FldUpdate(const int rates_total, const int prev_calculated)
+  {
+   if(!InpFldOn || g_fldHandle == INVALID_HANDLE)
+      return;
+   if(BarsCalculated(g_fldHandle) < rates_total)
+      return;                          // moving average not ready yet, try again on the next call
+   int toCopy = (prev_calculated <= 0) ? rates_total : rates_total - prev_calculated + 1;
+   if(CopyBuffer(g_fldHandle, 0, 0, toCopy, Ma) != toCopy)
+      return;
+
+   int    last = rates_total - 1;
+   double mult[3];
+   mult[0] = InpFldMult1; mult[1] = InpFldMult2; mult[2] = InpFldMult3;
+   bool redraw[3];
+   // shifts come from the last CLOSED bar, so they only change on a new bar
+   for(int k = 0; k < 3; k++)
+     {
+      int n = ShiftBars(gS.avdomcycle, mult[k]);
+      redraw[k] = (prev_calculated != rates_total) || (n != g_fldShift[k]);
+      g_fldShift[k] = n;
+      PlotIndexSetInteger(6 + k, PLOT_SHIFT, n);
+     }
+   FillLine(Fld1, redraw[0] ? 0 : last, last, g_fldShift[0], InpFldMult1);
+   FillLine(Fld2, redraw[1] ? 0 : last, last, g_fldShift[1], InpFldMult2);
+   FillLine(Fld3, redraw[2] ? 0 : last, last, g_fldShift[2], InpFldMult3);
+  }
+
+//+------------------------------------------------------------------+
+//| FLD peak / trough touching a Gann line                           |
+//+------------------------------------------------------------------+
+// Closest Gann line (square lines and arcs, degree lines, daily levels) to price v at chart bar d.
+// d is a chart bar index (0 = oldest, g_total-1 = forming candle, larger = future).
+bool FldFindTouch(const int d, const double v, const double tol, string &what)
+  {
+   int    last = g_total - 1;
+   int    t    = d - (last - g_sA);            // bars from the anchor candle
+   double best = tol + 1e-12;
+   bool   hit  = false;
+   string shp[5] = {"diagonal", "steep fan", "shallow fan", "arc", "horizontal"};
+
+   // Gann square: fans, arcs, horizontals
+   for(int i = 0; i < g_n; i++)
+     {
+      if(g_items[i].shape == 5 || g_items[i].cw <= 0.0)
+         continue;
+      double u = (t - g_items[i].ox) / g_items[i].cw;
+      if(u < 0.0 || u > 1.0)
+         continue;
+      double f;
+      if(!LevelAt(g_items[i].shape, g_items[i].p, u, f))
+         continue;
+      double lvl = g_items[i].oy + g_items[i].ch * f;
+      double dist = MathAbs(lvl - v);
+      if(dist < best)
+        {
+         best = dist;
+         hit  = true;
+         what = "Gann square " + shp[MathMax(0, MathMin(4, g_items[i].shape))] + " " + DoubleToString(lvl, _Digits);
+        }
+     }
+
+   // degree price projection lines (one set per replica column)
+   string dn[6] = {"MidHi", "MidLow", "WeakHi", "WeakLow", "ULHi", "ULLow"};
+   for(int j = 0; j < g_degN; j++)
+     {
+      if(t < g_deg[j].ta - 1e-9 || t > g_deg[j].tb + 1e-9)
+         continue;
+      double dist = MathAbs(g_deg[j].price - v);
+      if(dist < best)
+        {
+         best = dist;
+         hit  = true;
+         what = "degree " + dn[g_deg[j].k] + " (column " + IntegerToString(g_deg[j].col + 1) + ") " + DoubleToString(g_deg[j].price, _Digits);
+        }
+     }
+
+   // daily range levels (future bars use the last bar's levels)
+   if(ShowLevels)
+     {
+      int di = MathMin(d, last);
+      if(di >= 0)
+        {
+         double lv[6];
+         lv[0] = MidHiBuf[di]; lv[1] = MidLowBuf[di]; lv[2] = WeakHiBuf[di];
+         lv[3] = WeakLowBuf[di]; lv[4] = ULHiBuf[di]; lv[5] = ULLowBuf[di];
+         for(int q = 0; q < 6; q++)
+           {
+            if(lv[q] == EMPTY_VALUE || lv[q] == 0.0)
+               continue;
+            double dist = MathAbs(lv[q] - v);
+            if(dist < best)
+              {
+               best = dist;
+               hit  = true;
+               what = "daily " + dn[q] + " " + DoubleToString(lv[q], _Digits);
+              }
+           }
+        }
+     }
+   return(hit);
+  }
+
+void FldMark(const int k, const int d, const double v, const bool peak, const string what)
+  {
+   int      last = g_total - 1;
+   string   nm   = FLD_PFX + IntegerToString(k) + "_" + IntegerToString(d);
+   datetime tt   = ShiftToTime((double)(last - d));
+   if(!ObjectCreate(0, nm, OBJ_ARROW, 0, tt, v))
+      return;
+   ObjectSetInteger(0, nm, OBJPROP_ARROWCODE, 108);                 // filled circle
+   ObjectSetInteger(0, nm, OBJPROP_ANCHOR, ANCHOR_CENTER);
+   ObjectSetInteger(0, nm, OBJPROP_COLOR, InpFldHitColor);
+   ObjectSetInteger(0, nm, OBJPROP_WIDTH, MathMax(1, MathMin(5, InpFldHitWidth)));
+   ObjectSetInteger(0, nm, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, nm, OBJPROP_HIDDEN, true);
+   ObjectSetInteger(0, nm, OBJPROP_BACK, false);
+   double m = (k == 0) ? InpFldMult1 : (k == 1) ? InpFldMult2 : InpFldMult3;
+   ObjectSetString(0, nm, OBJPROP_TOOLTIP, "FLD " + DoubleToString(m, 1) + "x " + (peak ? "peak" : "trough") +
+                   " " + DoubleToString(v, _Digits) + " touches " + what);
+  }
+
+void FldTouchLine(const int k, const double &buf[], const int last, const int w, const int from, const int to, const double tol)
+  {
+   int nNow = g_fldShift[k];
+   if(nNow <= 0)
+      return;
+   for(int i = from; i <= to; i++)
+     {
+      double v = buf[i];
+      if(v == EMPTY_VALUE)
+         continue;
+      bool peak = true, trough = true;
+      for(int q = 1; q <= w && (peak || trough); q++)
+        {
+         double a = buf[i - q], b = buf[i + q];
+         if(a == EMPTY_VALUE || b == EMPTY_VALUE)
+           {
+            peak = false;
+            trough = false;
+            break;
+           }
+         if(!(v > a && v >= b)) peak = false;
+         if(!(v < a && v <= b)) trough = false;
+        }
+      if(!InpFldTroughs)
+         trough = false;
+      if(!peak && !trough)
+         continue;
+      string what;
+      if(FldFindTouch(i + nNow, v, tol, what))
+         FldMark(k, i + nNow, v, peak, what);
+     }
+  }
+
+// re-scans the FLD lines once per candle and marks every peak / trough that touches a Gann line
+void FldTouchScan()
+  {
+   ObjectsDeleteAll(0, FLD_PFX);
+   if(!InpFldOn || !InpFldTouchOn || !g_built || g_sA < 1 || g_total < 10)
+      return;
+
+   double sum = 0.0;
+   int    cnt = 0;
+   for(int s = 1; s <= 20 && s < ArraySize(g_rates); s++)
+     {
+      sum += g_rates[s].high - g_rates[s].low;
+      cnt++;
+     }
+   double tol = (cnt > 0 ? sum / cnt : 0.0) * InpFldTolMult;
+   if(tol <= 0.0)
+      tol = _Point;
+
+   int last = g_total - 1;
+   int w    = MathMax(1, InpFldPivotBars);
+   int from = MathMax(w, last - MathMax(10, InpFldScanBars));
+   int to   = last - 1 - w;                          // closed candles only
+   if(to < from)
+      return;
+   FldTouchLine(0, Fld1, last, w, from, to, tol);
+   FldTouchLine(1, Fld2, last, w, from, to, tol);
+   FldTouchLine(2, Fld3, last, w, from, to, tol);
+  }
+
+//+------------------------------------------------------------------+
 //| Init / Deinit / Calculate                                        |
 //+------------------------------------------------------------------+
 int OnInit()
   {
-   SetIndexBuffer(6, Src,    INDICATOR_CALCULATIONS);
-   SetIndexBuffer(7, EmaF,   INDICATOR_CALCULATIONS);
-   SetIndexBuffer(8, EmaS,   INDICATOR_CALCULATIONS);
-   SetIndexBuffer(9, Ppo,    INDICATOR_CALCULATIONS);
-   SetIndexBuffer(10, Avd,    INDICATOR_CALCULATIONS);
-   SetIndexBuffer(11, Crsi,   INDICATOR_CALCULATIONS);
-   SetIndexBuffer(12, HiBand, INDICATOR_CALCULATIONS);
-   SetIndexBuffer(13, LoBand, INDICATOR_CALCULATIONS);
-   SetIndexBuffer(14, CvdAbs, INDICATOR_CALCULATIONS);
-   SetIndexBuffer(15, CcvO,   INDICATOR_CALCULATIONS);
-   SetIndexBuffer(16, CcvUp,  INDICATOR_CALCULATIONS);
-   SetIndexBuffer(17, CcvDn,  INDICATOR_CALCULATIONS);
-   SetIndexBuffer(18, ExtVal, INDICATOR_CALCULATIONS);
-   SetIndexBuffer(19, ExtDir, INDICATOR_CALCULATIONS);
-   SetIndexBuffer(20, ExtKind,INDICATOR_CALCULATIONS);
+   SetIndexBuffer(6, Fld1, INDICATOR_DATA);
+   SetIndexBuffer(7, Fld2, INDICATOR_DATA);
+   SetIndexBuffer(8, Fld3, INDICATOR_DATA);
+   SetIndexBuffer(9, Src, INDICATOR_CALCULATIONS);
+   SetIndexBuffer(10, EmaF, INDICATOR_CALCULATIONS);
+   SetIndexBuffer(11, EmaS, INDICATOR_CALCULATIONS);
+   SetIndexBuffer(12, Ppo, INDICATOR_CALCULATIONS);
+   SetIndexBuffer(13, Avd, INDICATOR_CALCULATIONS);
+   SetIndexBuffer(14, Crsi, INDICATOR_CALCULATIONS);
+   SetIndexBuffer(15, HiBand, INDICATOR_CALCULATIONS);
+   SetIndexBuffer(16, LoBand, INDICATOR_CALCULATIONS);
+   SetIndexBuffer(17, CvdAbs, INDICATOR_CALCULATIONS);
+   SetIndexBuffer(18, CcvO, INDICATOR_CALCULATIONS);
+   SetIndexBuffer(19, CcvUp, INDICATOR_CALCULATIONS);
+   SetIndexBuffer(20, CcvDn, INDICATOR_CALCULATIONS);
+   SetIndexBuffer(21, ExtVal, INDICATOR_CALCULATIONS);
+   SetIndexBuffer(22, ExtDir, INDICATOR_CALCULATIONS);
+   SetIndexBuffer(23, ExtKind, INDICATOR_CALCULATIONS);
+   SetIndexBuffer(24, Ma, INDICATOR_CALCULATIONS);
 
    // unique object-name prefixes per instance, so several copies can share one chart
    // (a trailing "_" ends every prefix, so "1" never matches "12"; "_" inside a user name is replaced)
@@ -1663,6 +1922,7 @@ int OnInit()
    ARR_PFX  = "GannSqArr_"  + id + "_";
    DEG_PFX  = "GannDeg_"    + id + "_";
    BOX_PFX  = "GannBox_"    + id + "_";
+   FLD_PFX  = "GannFld_"    + id + "_";
 
    if(UserScale <= 0.0 || DegScale <= 0.0)
      {
@@ -1684,6 +1944,30 @@ int OnInit()
       PlotIndexSetInteger(p, PLOT_DRAW_TYPE, ShowLevels ? DRAW_LINE : DRAW_NONE);
       PlotIndexSetDouble(p, PLOT_EMPTY_VALUE, EMPTY_VALUE);
      }
+   // FLD plots
+   color   fcol[3]  = {InpFldColor1, InpFldColor2, InpFldColor3};
+   double  fmul[3]  = {InpFldMult1, InpFldMult2, InpFldMult3};
+   for(int k = 0; k < 3; k++)
+     {
+      PlotIndexSetInteger(6 + k, PLOT_DRAW_TYPE, InpFldOn ? DRAW_LINE : DRAW_NONE);
+      PlotIndexSetInteger(6 + k, PLOT_LINE_COLOR, fcol[k]);
+      PlotIndexSetInteger(6 + k, PLOT_LINE_WIDTH, MathMax(1, InpFldWidth));
+      PlotIndexSetInteger(6 + k, PLOT_SHIFT, 0);
+      PlotIndexSetString(6 + k, PLOT_LABEL, "FLD " + DoubleToString(fmul[k], 1) + "x cycle");
+      PlotIndexSetDouble(6 + k, PLOT_EMPTY_VALUE, EMPTY_VALUE);
+     }
+   if(InpFldOn)
+     {
+      g_fldHandle = iMA(_Symbol, _Period, MathMax(1, InpFldMAPeriod), 0, InpFldMAMethod, InpFldMAPrice);
+      if(g_fldHandle == INVALID_HANDLE)
+        {
+         Print("FLD: iMA failed, error ", GetLastError());
+         return(INIT_FAILED);
+        }
+      if(InpFldChartShift)
+         ChartSetInteger(0, CHART_SHIFT, true);
+     }
+   ArrayInitialize(g_fldShift, 0);
    IndicatorSetInteger(INDICATOR_DIGITS, _Digits);
 
    ArraySetAsSeries(g_rates, true);
@@ -1697,10 +1981,13 @@ int OnInit()
 
 void OnDeinit(const int reason)
   {
+   if(g_fldHandle != INVALID_HANDLE)
+      IndicatorRelease(g_fldHandle);
    ObjectsDeleteAll(0, PFX);
    ObjectsDeleteAll(0, ARR_PFX);
    ObjectsDeleteAll(0, DEG_PFX);
    ObjectsDeleteAll(0, BOX_PFX);
+   ObjectsDeleteAll(0, FLD_PFX);
    ObjectDelete(0, INFO_OBJ);
    ChartRedraw();
   }
@@ -1725,6 +2012,7 @@ int OnCalculate(const int rates_total, const int prev_calculated, const datetime
       ResetState(gS);
       gCommittedTo = -1;
       g_built = false;                 // history (re)loaded: rebuild the square with fresh CRSI values
+      g_fldScanBar = 0;
       g_anchorDay  = 0;
       g_anchorOpen = 0.0;
      }
@@ -1792,8 +2080,16 @@ int OnCalculate(const int rates_total, const int prev_calculated, const datetime
         }
      }
 
+   FldUpdate(rates_total, prev_calculated);
    ShowInfo(rates_total - 2);
    Update();
+   datetime barNow = iTime(_Symbol, _Period, 0);
+   if(g_built && barNow != g_fldScanBar && (g_fldShift[0] + g_fldShift[1] + g_fldShift[2]) > 0)
+     {
+      FldTouchScan();
+      g_fldScanBar = barNow;
+      ChartRedraw();
+     }
    return(rates_total);
   }
 //+------------------------------------------------------------------+
