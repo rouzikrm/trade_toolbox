@@ -207,20 +207,27 @@ input int                InpFldMAPeriod   = 1;              // MA period (1 = pr
 input ENUM_MA_METHOD     InpFldMAMethod   = MODE_SMA;       // MA method
 input ENUM_APPLIED_PRICE InpFldMAPrice    = PRICE_MEDIAN;   // MA price
 input ENUM_FLD_MODE      InpFldMode       = FLD_CURRENT;    // Shift mode
-input double             InpFldMult1      = 0.5;            // Line 1: cycle multiplier
+input double             InpFldMult1      = 4.0;            // Line 1: cycle multiplier
 input double             InpFldMult2      = 1.0;            // Line 2: cycle multiplier
 input double             InpFldMult3      = 2.0;            // Line 3: cycle multiplier
 input color              InpFldColor1     = clrDodgerBlue;  // Line 1 color
 input color              InpFldColor2     = clrOrange;      // Line 2 color
 input color              InpFldColor3     = clrMagenta;     // Line 3 color
-input int                InpFldWidth      = 1;              // Line width
+input int                InpFldWidth      = 2;              // Line width
 input bool               InpFldChartShift = true;           // Turn on chart shift (show the future area)
 input bool               InpFldTouchOn    = true;           // Mark where a FLD peak / trough touches a Gann line
-input double             InpFldTolMult    = 0.25;           // Touch tolerance = this x average candle range (last 20 candles)
+input double             InpFldTolMult    = 0.5;           // Touch tolerance = this x average candle range (last 20 candles)
 input int                InpFldPivotBars  = 3;              // Bars on each side that define a peak / trough
 input bool               InpFldTroughs    = true;           // Also mark troughs (false = peaks only)
 input int                InpFldScanBars   = 500;            // How many bars back are scanned for touches
 input color              InpFldHitColor   = clrGold;        // Touch marker colour
+input bool               InpFldSigHl      = true;           // Highlight touches that are near a CRSI(+CCV) confirmed buy / sell signal
+input int                InpFldSigBars    = 3;              // "Near" = within this many bars of the signal candle
+input bool               InpFldSigMatch   = false;          // Direction must match (trough near a BUY, peak near a SELL)
+input color              InpFldSigBuyCol  = clrLime;        // Touch near a BUY signal
+input color              InpFldSigSellCol = clrRed;         // Touch near a SELL signal
+input bool               InpFldOnlyNear   = false;          // Show ONLY the touches near a signal (hide the others)
+input int                InpFldToggleKey  = 70;             // Key that switches the "only near signals" filter on/off while running (70 = F, 0 = none)
 input int                InpFldHitWidth   = 3;              // Touch marker size (1-5)
 
 input group "Alerts (fire when a candle closes and activated a line)"
@@ -273,6 +280,8 @@ double Ma[];                         // moving average of the chosen price
 int    g_fldHandle = INVALID_HANDLE;
 int    g_fldShift[3] = {0, 0, 0};    // current shift of each line, in bars
 datetime g_fldScanBar = 0;            // candle on which the touch scan last ran
+uchar    g_sigMark[];                 // per candle (chronological): 1 = confirmed BUY signal, 2 = confirmed SELL signal
+bool     g_fldFilter = false;         // "only touches near a signal" filter (starts from InpFldOnlyNear, F key toggles it)
 
 //--- daily range levels
 double   MidHiBuf[], MidLowBuf[], WeakHiBuf[], WeakLowBuf[], ULHiBuf[], ULLowBuf[];
@@ -938,6 +947,9 @@ void MarkBox(const int s, const bool support)
 // support (CRSI near LowBound): up arrow under the candle; resistance (CRSI near HighBound): down arrow above it
 void MarkArrow(const int s, const bool support, const string what = "Gann")
   {
+   int sigIdx = g_total - 1 - s;        // remember the signal candle (used by the FLD touch highlight)
+   if(sigIdx >= 0 && sigIdx < ArraySize(g_sigMark))
+      g_sigMark[sigIdx] |= (uchar)(support ? 1 : 2);
    MarkBox(s, support);                 // R:R box at the same signal (independent of the arrow switch)
    if(!InpArrowOn)
       return;
@@ -1359,6 +1371,7 @@ void DrawDegrees()
 
 void Rebuild()
   {
+   ArrayInitialize(g_sigMark, 0);       // signals are re-recorded by the scans below
    ObjectsDeleteAll(0, PFX);
    ObjectsDeleteAll(0, ARR_PFX);          // arrows are re-created by the scan below
    ObjectsDeleteAll(0, DEG_PFX);          // degree levels are re-created by DrawDegrees()
@@ -1481,6 +1494,8 @@ void ShowInfo(const int last)   // last = index of the newest closed bar
             txt += "  |  last extremum n/a";
         }
      }
+   if(InpFldOn && InpFldTouchOn)
+      txt += g_fldFilter ? "  |  FLD touches: near signals only" : "  |  FLD touches: all";
    if(InpFldOn)
       txt += "  |  FLD shift " + IntegerToString(g_fldShift[0]) + " / " + IntegerToString(g_fldShift[1]) + " / " + IntegerToString(g_fldShift[2]) + " bars";
    if(InpBiasOn)
@@ -1731,6 +1746,11 @@ bool FldFindTouch(const int d, const double v, const double tol, string &what)
   {
    int    last = g_total - 1;
    int    t    = d - (last - g_sA);            // bars from the anchor candle
+   if(t < 0 || t > (int)MathRound(g_W))         // only extrema that fall inside the square's time span are marked
+      return(false);
+   datetime tm = ShiftToTime((double)(last - d));   // date/time where the marker would be drawn
+   if(tm < InpAnchorTime || tm > InpEndTime)        // strictly between the square's start and end date
+      return(false);
    double best = tol + 1e-12;
    bool   hit  = false;
    string shp[5] = {"diagonal", "steep fan", "shallow fan", "arc", "horizontal"};
@@ -1797,23 +1817,52 @@ bool FldFindTouch(const int d, const double v, const double tol, string &what)
    return(hit);
   }
 
-void FldMark(const int k, const int d, const double v, const bool peak, const string what)
+// confirmed signals close to chart bar d: 1 = BUY, 2 = SELL (0 = none). peak: used when the direction must match.
+int FldNearSignal(const int d, const bool peak)
+  {
+   int n  = ArraySize(g_sigMark);
+   int w  = MathMax(0, InpFldSigBars);
+   int m  = 0;
+   for(int q = MathMax(0, d - w); q <= d + w && q < n; q++)
+      m |= (int)g_sigMark[q];
+   if(InpFldSigMatch)
+     {
+      if(peak)  m &= 2;                // peak  -> only a SELL signal counts
+      else      m &= 1;                // trough -> only a BUY signal counts
+     }
+   return(m);
+  }
+
+void FldMark(const int k, const int d, const double v, const bool peak, const string what, const int nearMask)
   {
    int      last = g_total - 1;
    string   nm   = FLD_PFX + IntegerToString(k) + "_" + IntegerToString(d);
    datetime tt   = ShiftToTime((double)(last - d));
    if(!ObjectCreate(0, nm, OBJ_ARROW, 0, tt, v))
       return;
+   color c = InpFldHitColor;
+   int   w = MathMax(1, MathMin(5, InpFldHitWidth));
+   string sig = "";
+   if(nearMask != 0)
+     {
+      sig = (nearMask == 3) ? " | nearMask CRSI BUY and SELL signals" : (nearMask == 1) ? " | nearMask CRSI BUY signal" : " | nearMask CRSI SELL signal";
+      if(InpFldSigHl)
+        {
+         if(nearMask == 1)      c = InpFldSigBuyCol;
+         else if(nearMask == 2) c = InpFldSigSellCol;
+         w = MathMin(5, w + 1);
+        }
+     }
    ObjectSetInteger(0, nm, OBJPROP_ARROWCODE, 108);                 // filled circle
    ObjectSetInteger(0, nm, OBJPROP_ANCHOR, ANCHOR_CENTER);
-   ObjectSetInteger(0, nm, OBJPROP_COLOR, InpFldHitColor);
-   ObjectSetInteger(0, nm, OBJPROP_WIDTH, MathMax(1, MathMin(5, InpFldHitWidth)));
+   ObjectSetInteger(0, nm, OBJPROP_COLOR, c);
+   ObjectSetInteger(0, nm, OBJPROP_WIDTH, w);
    ObjectSetInteger(0, nm, OBJPROP_SELECTABLE, false);
    ObjectSetInteger(0, nm, OBJPROP_HIDDEN, true);
    ObjectSetInteger(0, nm, OBJPROP_BACK, false);
-   double m = (k == 0) ? InpFldMult1 : (k == 1) ? InpFldMult2 : InpFldMult3;
-   ObjectSetString(0, nm, OBJPROP_TOOLTIP, "FLD " + DoubleToString(m, 1) + "x " + (peak ? "peak" : "trough") +
-                   " " + DoubleToString(v, _Digits) + " touches " + what);
+   double mu = (k == 0) ? InpFldMult1 : (k == 1) ? InpFldMult2 : InpFldMult3;
+   ObjectSetString(0, nm, OBJPROP_TOOLTIP, "FLD " + DoubleToString(mu, 1) + "x " + (peak ? "peak" : "trough") +
+                   " " + DoubleToString(v, _Digits) + " touches " + what + sig);
   }
 
 void FldTouchLine(const int k, const double &buf[], const int last, const int w, const int from, const int to, const double tol)
@@ -1844,8 +1893,12 @@ void FldTouchLine(const int k, const double &buf[], const int last, const int w,
       if(!peak && !trough)
          continue;
       string what;
-      if(FldFindTouch(i + nNow, v, tol, what))
-         FldMark(k, i + nNow, v, peak, what);
+      if(!FldFindTouch(i + nNow, v, tol, what))
+         continue;
+      int nearMask = FldNearSignal(i + nNow, peak);
+      if(g_fldFilter && nearMask == 0)
+         continue;                                  // filter: keep only touches nearMask a confirmed signal
+      FldMark(k, i + nNow, v, peak, what, nearMask);
      }
   }
 
@@ -1951,7 +2004,7 @@ int OnInit()
      {
       PlotIndexSetInteger(6 + k, PLOT_DRAW_TYPE, InpFldOn ? DRAW_LINE : DRAW_NONE);
       PlotIndexSetInteger(6 + k, PLOT_LINE_COLOR, fcol[k]);
-      PlotIndexSetInteger(6 + k, PLOT_LINE_WIDTH, MathMax(1, InpFldWidth));
+      PlotIndexSetInteger(6 + k, PLOT_LINE_WIDTH, 3.0);
       PlotIndexSetInteger(6 + k, PLOT_SHIFT, 0);
       PlotIndexSetString(6 + k, PLOT_LABEL, "FLD " + DoubleToString(fmul[k], 1) + "x cycle");
       PlotIndexSetDouble(6 + k, PLOT_EMPTY_VALUE, EMPTY_VALUE);
@@ -1968,6 +2021,7 @@ int OnInit()
          ChartSetInteger(0, CHART_SHIFT, true);
      }
    ArrayInitialize(g_fldShift, 0);
+   g_fldFilter = InpFldOnlyNear;
    IndicatorSetInteger(INDICATOR_DIGITS, _Digits);
 
    ArraySetAsSeries(g_rates, true);
@@ -1977,6 +2031,17 @@ int OnInit()
    gCommittedTo = -1;
    IndicatorSetString(INDICATOR_SHORTNAME, (g_tag != "") ? "Gann Square + CRSI [" + g_tag + "]" : "Gann Square + CRSI");
    return(INIT_SUCCEEDED);
+  }
+
+void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
+  {
+   if(id == CHARTEVENT_KEYDOWN && InpFldToggleKey > 0 && lparam == InpFldToggleKey && InpFldOn && InpFldTouchOn)
+     {
+      g_fldFilter = !g_fldFilter;
+      FldTouchScan();
+      g_fldScanBar = iTime(_Symbol, _Period, 0);
+      ChartRedraw();
+     }
   }
 
 void OnDeinit(const int reason)
@@ -2013,6 +2078,7 @@ int OnCalculate(const int rates_total, const int prev_calculated, const datetime
       gCommittedTo = -1;
       g_built = false;                 // history (re)loaded: rebuild the square with fresh CRSI values
       g_fldScanBar = 0;
+      ArrayResize(g_sigMark, 0);
       g_anchorDay  = 0;
       g_anchorOpen = 0.0;
      }
@@ -2041,6 +2107,15 @@ int OnCalculate(const int rates_total, const int prev_calculated, const datetime
      }
    gCommittedTo = rates_total - 2;
    g_total = rates_total;
+   {
+      int oldN = ArraySize(g_sigMark);
+      if(oldN != rates_total)
+        {
+         ArrayResize(g_sigMark, rates_total, 1000);
+         for(int q = oldN; q < rates_total; q++)
+            g_sigMark[q] = 0;
+        }
+   }
 
    //--- daily range level lines (anchor = open of the first candle at/after StartHour:StartMinute)
    const int lvStartSec = StartHour * 3600 + StartMinute * 60;
